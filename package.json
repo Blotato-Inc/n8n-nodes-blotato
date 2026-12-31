@@ -1,6 +1,6 @@
 {
 	"name": "@blotato/n8n-nodes-blotato",
-	"version": "1.0.10",
+	"version": "1.1.0",
 	"description": "Official n8n Blotato node",
 	"keywords": [
 		"n8n-community-node-package",
@@ -21,15 +21,18 @@
 	},
 	"main": "index.js",
 	"scripts": {
+		"test": "npm run build && node --test",
 		"build": "npx rimraf dist && tsc && gulp build:icons",
 		"dev": "tsc --watch",
 		"format": "prettier nodes credentials --write",
 		"lint": "eslint nodes credentials package.json",
 		"lintfix": "eslint nodes credentials package.json --fix",
-		"prepublishOnly": "npm run build && npm run lint -c .eslintrc.prepublish.js nodes credentials package.json"
+		"lint:release": "eslint -c .eslintrc.prepublish.js nodes credentials package.json",
+		"prepublishOnly": "npm run build && npm run lint:release"
 	},
 	"files": [
-		"dist"
+		"dist/credentials",
+		"dist/nodes"
 	],
 	"n8n": {
 		"n8nNodesApiVersion": 1,
@@ -37,10 +40,12 @@
 			"dist/credentials/BlotatoApi.credentials.js"
 		],
 		"nodes": [
-			"dist/nodes/Blotato/Blotato.node.js"
+			"dist/nodes/Blotato/Blotato.node.js",
+			"dist/nodes/Blotato/BlotatoTrigger.node.js"
 		]
 	},
 	"devDependencies": {
+		"@types/node": "^20.19.43",
 		"@typescript-eslint/parser": "~8.32.0",
 		"eslint": "^8.57.0",
 		"eslint-plugin-n8n-nodes-base": "^1.16.3",
