@@ -2,6 +2,7 @@ import type {
 	IExecuteFunctions,
 	ILoadOptionsFunctions,
 	INodeExecutionData,
+	INodeProperties,
 	INodeType,
 	INodeTypeDescription,
 	IHttpRequestOptions,
@@ -11,9 +12,61 @@ import type {
 	JsonObject,
 } from 'n8n-workflow';
 import { NodeConnectionType, NodeOperationError, NodeApiError } from 'n8n-workflow';
-import { getAccounts, getSubaccounts, getTemplates } from './SearchFunctions';
+import {
+	getAccounts,
+	getDiscordChannels,
+	getGoogleLocations,
+	getSlackChannels,
+	getSubaccounts,
+	getTemplates,
+	getYoutubePlaylists,
+	lookupError,
+} from './SearchFunctions';
+import { sendMessage, getReplySources } from './MessageSend';
+import { executeInboxRead } from './InboxRead';
+import { writeComment } from './CommentWrite';
+import { commentProperties, getComments } from './Comments';
+import { messageProperties, getMessages } from './Messages';
+import { conversationProperties, getConversations } from './Conversations';
+import { dmAutomationProperties, executeDmAutomation, getDmAutomations } from './DmAutomations';
+import { analyticsProperties, executeAnalytics } from './Analytics';
+import { creditProperties, executeCredit } from './Credits';
+import { accountField, facebookPageField, accountProperties, executeAccountRead, getPinterestBoards, locatorId } from './Accounts';
+import { uploadFileDirectly } from './MediaUpload';
+import { discordTarget } from './Discord';
+import { telegramOptions, telegramTarget, type TelegramOptions } from './Telegram';
+import {
+	googleBusinessFields,
+	googleBusinessDetails,
+	googleBusinessOptions,
+	googleBusinessTarget,
+	type GoogleBusinessOptions,
+} from './GoogleBusiness';
+import { postReadProperties } from './PostDescription';
+import { executePostRead, getPublishedPosts } from './PostRead';
+import { schedulingProperties } from './SchedulingDescription';
+import { executeScheduling, getScheduledPosts, getPostingSlots } from './Scheduling';
 
 // Type definitions
+type PostContent = {
+	text: string;
+	mediaUrls: string[];
+};
+
+type BlotatoBody =
+	| { source: { sourceType: string; text?: string; url?: string }; customInstructions?: string }
+	| { templateId: string; inputs: Record<string, unknown>; prompt: string; render: boolean }
+	| { url: string }
+	| {
+			post: {
+				accountId: string;
+				target: { targetType: string; [key: string]: unknown };
+				content: PostContent & { platform: string; additionalPosts?: PostContent[] };
+			};
+			scheduledTime?: string;
+			useNextFreeSlot?: boolean;
+	  };
+
 interface TemplateInput {
 	name: string;
 	label?: string;
@@ -36,7 +89,61 @@ interface TemplateData {
 
 
 // Constants
-const THREAD_SUPPORTED_PLATFORMS = ['twitter', 'threads', 'bluesky'];
+const MEDIA_ONLY_THREADS = ['discord', 'telegram'];
+const THREAD_SUPPORTED_PLATFORMS = ['twitter', 'threads', 'bluesky', ...MEDIA_ONLY_THREADS];
+const SLACK_CHANNEL_ID = /^[CG][A-Z0-9]{6,}$/;
+
+function splitMediaUrls(value: string, platform: string) {
+	// Keep commas inside image transformation URLs when splitting an album.
+	const separator = platform === 'telegram' || platform === 'googlebusiness'
+		? /,(?=\s*[a-z][a-z0-9+.-]*:\/\/)/i
+		: ',';
+	return value.split(separator).map((url) => url.trim()).filter(Boolean);
+}
+
+function channelField(platform: 'slack' | 'discord'): INodeProperties {
+	const slack = platform === 'slack';
+	return {
+		displayName: 'Channel',
+		name: slack ? 'slackChannelId' : 'discordChannelId',
+		type: 'resourceLocator',
+		default: { mode: 'list', value: '' },
+		required: true,
+		displayOptions: {
+			show: { resource: ['post'], operation: ['create'], platform: [platform] },
+		},
+		typeOptions: { loadOptionsDependsOn: ['accountId.value'] },
+		modes: [
+			{
+				displayName: 'From List',
+				name: 'list',
+				type: 'list',
+				placeholder: 'Select a connected channel',
+				typeOptions: { searchListMethod: slack ? 'getSlackChannels' : 'getDiscordChannels' },
+			},
+			{
+				displayName: 'By ID',
+				name: 'id',
+				type: 'string',
+				placeholder: slack ? 'e.g. C0123456789' : 'e.g. 1234567890123456789',
+				validation: [
+					{
+						type: 'regex',
+						properties: {
+							regex: slack ? SLACK_CHANNEL_ID.source : '^[0-9]+$',
+							errorMessage: slack
+								? 'Enter a Slack channel ID such as C0123456789'
+								: 'Enter a numeric Discord channel ID',
+						},
+					},
+				],
+			},
+		],
+		description: slack
+			? 'Connect the channel in Blotato Accounts. For a private channel, invite the Blotato app to the channel first.'
+			: 'Choose a text, announcement or forum channel connected in Blotato Accounts',
+	};
+}
 
 // Binary upload constants
 const BINARY_UPLOAD_MAX_SIZE_MB = 15;
@@ -163,7 +270,7 @@ export class Blotato implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'Blotato',
 		name: 'blotato',
-		icon: 'file:blotato.svg',
+		icon: { light: 'file:blotato.svg', dark: 'file:blotato.svg' },
 		group: ['input'],
 		version: [2],
 		subtitle: '={{$parameter["resource"] + ": " + $parameter["operation"]}}',
@@ -222,18 +329,29 @@ export class Blotato implements INodeType {
 				type: 'options',
 				noDataExpression: true,
 				options: [
+					{ name: 'Analytics', value: 'analytics' },
+					{ name: 'Billing', value: 'billing' },
+					{ name: 'Comment', value: 'comment' },
+					{ name: 'Conversation', value: 'conversation' },
+					{ name: 'DM Automation', value: 'dmAutomation' },
 					{
 						name: 'Media',
 						value: 'media',
 					},
+					{ name: 'Message', value: 'message' },
+					{ name: 'Pinterest Board', value: 'pinterestBoard' },
 					{
 						name: 'Post',
 						value: 'post',
 					},
+					{ name: 'Published Post', value: 'publishedPost' },
+					{ name: 'Schedule Slot', value: 'postingSlot' },
+					{ name: 'Scheduled Post', value: 'scheduledPost' },
 					{
 						name: 'Source',
 						value: 'source',
 					},
+					{ name: 'User', value: 'user' },
 					{
 						name: 'Video',
 						value: 'video',
@@ -245,6 +363,15 @@ export class Blotato implements INodeType {
 			// ----------------------------------
 			//         Operations
 			// ----------------------------------
+
+			...schedulingProperties,
+			...accountProperties,
+			...analyticsProperties,
+			...commentProperties,
+			...conversationProperties,
+			...creditProperties,
+			...dmAutomationProperties,
+			...messageProperties,
 
 			// ------------- source --------------
 
@@ -420,7 +547,7 @@ export class Blotato implements INodeType {
 					{
 						name: 'Create Visual',
 						value: 'create',
-						description: 'Create a visual (video, carousel, or infographic) from a template',
+						description: 'Create a visual from a template. Generating AI images or videos uses Blotato credits.',
 						action: 'Create visual',
 					},
 					{
@@ -437,6 +564,15 @@ export class Blotato implements INodeType {
 					},
 				],
 				default: 'create',
+			},
+
+			{
+				displayName:
+					'Templates that generate AI images or videos use Blotato credits. Check Billing → Get Credit Balance before running.',
+				name: 'visualCreditNotice',
+				type: 'notice',
+				default: '',
+				displayOptions: { show: { resource: ['video'], operation: ['create'] } },
 			},
 
 			// Template selection
@@ -567,11 +703,45 @@ export class Blotato implements INodeType {
 					{
 						name: 'Upload',
 						value: 'upload',
-						description: 'Upload image or video',
+						description: 'Upload a public URL or up to 15 MB of binary data',
 						action: 'Upload media',
+					},
+					{
+						name: 'Presigned Upload (Local Files)',
+						value: 'uploadFile',
+						description: 'Upload a binary file up to your plan limit and return its public URL',
+						action: 'Upload a local file using a presigned URL',
 					},
 				],
 				default: 'upload',
+			},
+
+			{
+				displayName: 'Input Binary Field',
+				name: 'binaryPropertyName',
+				type: 'string',
+				required: true,
+				default: 'data',
+				displayOptions: { show: { resource: ['media'], operation: ['uploadFile'] } },
+				description: 'Field containing the image or video to upload. The uploaded file will have a public URL.',
+			},
+			{
+				displayName: 'Options',
+				name: 'uploadOptions',
+				type: 'collection',
+				default: {},
+				placeholder: 'Add Option',
+				displayOptions: { show: { resource: ['media'], operation: ['uploadFile'] } },
+				options: [
+					{
+						displayName: 'File Name',
+						name: 'fileName',
+						type: 'string',
+						default: '',
+						placeholder: 'e.g. product-demo.mp4',
+						description: 'Override the incoming file name. Include an extension matching the file type.',
+					},
+				],
 			},
 
 			// upload media
@@ -587,7 +757,7 @@ export class Blotato implements INodeType {
 						operation: ['upload'],
 					},
 				},
-				description: `Whether to use binary data instead of URL. Note: Binary uploads are limited to ${BINARY_UPLOAD_MAX_SIZE_MB}MB. For larger files, use URL upload with services like Google Drive (up to 60MB), Dropbox, Frame.io, or S3/GCS buckets.`,
+				description: `Whether to use binary data up to ${BINARY_UPLOAD_MAX_SIZE_MB} MB instead of a public URL. For larger files choose Presigned Upload (Local Files).`,
 			},
 
 			// Media URL field
@@ -642,16 +812,24 @@ export class Blotato implements INodeType {
 						action: 'Create post',
 					},
 					{
-						name: 'Get',
+						name: 'Get Many',
+						value: 'getAll',
+						description: 'List scheduled, published and failed posts in a time window',
+						action: 'Get many posts',
+					},
+					{
+						name: 'Get Status',
 						value: 'get',
 						description: 'Get post status by submission ID',
-						action: 'Get post',
+						action: 'Get post status',
 					},
 				],
 				default: 'create',
 			},
 
-			// Post Submission ID for Get operation
+			...postReadProperties,
+
+			// Post Submission ID for Get Status
 			{
 				displayName: 'Post Submission ID',
 				name: 'postSubmissionId',
@@ -675,14 +853,18 @@ export class Blotato implements INodeType {
 				type: 'options',
 				options: [
 					{ name: 'Bluesky', value: 'bluesky' },
+					{ name: 'Discord', value: 'discord' },
 					{ name: 'Facebook', value: 'facebook' },
+					{ name: 'Google Business', value: 'googlebusiness' },
 					{ name: 'Instagram', value: 'instagram' },
-					{ name: 'Linkedin', value: 'linkedin' },
+					{ name: 'LinkedIn', value: 'linkedin' },
 					{ name: 'Pinterest', value: 'pinterest' },
+					{ name: 'Slack', value: 'slack' },
+					{ name: 'Telegram', value: 'telegram' },
 					{ name: 'Threads', value: 'threads' },
-					{ name: 'Tiktok', value: 'tiktok' },
+					{ name: 'TikTok', value: 'tiktok' },
 					{ name: 'Twitter', value: 'twitter' },
-					{ name: 'Youtube', value: 'youtube' },
+					{ name: 'YouTube', value: 'youtube' },
 				],
 				default: 'instagram',
 				description: 'Social media platform',
@@ -695,48 +877,18 @@ export class Blotato implements INodeType {
 				},
 			},
 
-			// post.accountId
 			{
-				displayName: 'Account',
-				name: 'accountId',
-				type: 'resourceLocator',
-				modes: [
-					{
-						displayName: 'From List',
-						name: 'list',
-						type: 'list',
-						placeholder: 'Select an account for the chosen platform',
-						typeOptions: {
-							searchListMethod: 'getAccounts',
-							searchable: false,
-						},
-					},
-					{
-						displayName: 'By ID',
-						name: 'id',
-						type: 'string',
-						placeholder: 'e.g. 1234',
-						validation: [
-							{
-								type: 'regex',
-								properties: {
-									regex: '^[1-9]+[0-9]*$',
-									errorMessage: 'Not a valid account ID',
-								},
-							},
-						],
-					},
-				],
-				default: { mode: 'list', value: '' },
-				required: true,
-				displayOptions: {
-					show: {
-						resource: ['post'],
-						operation: ['create'],
-					},
-				},
-				description: 'Your Blotato social media account ID',
+				...accountField,
+				displayOptions: { show: { resource: ['post'], operation: ['create'] } },
 			},
+			{
+				...accountField,
+				displayOptions: { show: { resource: ['pinterestBoard'], operation: ['getAll'] } },
+			},
+
+			channelField('slack'),
+			channelField('discord'),
+			...googleBusinessFields,
 
 			// post.content.text
 			{
@@ -749,6 +901,7 @@ export class Blotato implements INodeType {
 				default: '',
 				required: true,
 				displayOptions: {
+					hide: { platform: ['slack', ...MEDIA_ONLY_THREADS] },
 					show: {
 						resource: ['post'],
 						operation: ['create'],
@@ -756,14 +909,27 @@ export class Blotato implements INodeType {
 				},
 				description: 'The main text for your post',
 			},
+			{
+				displayName: 'Text',
+				name: 'postContentText',
+				type: 'string',
+				typeOptions: { rows: 3 },
+				default: '',
+				displayOptions: {
+					show: { resource: ['post'], operation: ['create'], platform: ['slack', ...MEDIA_ONLY_THREADS] },
+				},
+				description: 'Add text or attach media. Discord and Telegram support images and videos. Slack supports images only.',
+			},
 
 			// post.content.mediaUrls
+			...googleBusinessDetails,
 			{
 				displayName: 'Media URLs',
 				name: 'postContentMediaUrls',
 				type: 'string',
 				default: '',
 				displayOptions: {
+					hide: { platform: ['googlebusiness'] },
 					show: {
 						resource: ['post'],
 						operation: ['create'],
@@ -772,6 +938,19 @@ export class Blotato implements INodeType {
 				description: 'Comma-separated list of media URLs',
 				placeholder:
 					'https://database.blotato.com/image1.jpg, https://database.blotato.com/image2.jpg',
+			},
+
+			{
+				displayName: 'Forum or Thread Title',
+				name: 'discordTitle',
+				type: 'string',
+				default: '',
+				placeholder: 'Required for forum posts',
+				displayOptions: {
+					show: { resource: ['post'], operation: ['create'], platform: ['discord'] },
+				},
+				description:
+					'Name the forum post or the thread for your replies. Up to 100 characters. Leave blank in a text or announcement channel to use the default thread name.',
 			},
 
 			// Schedule Next Free Slot
@@ -786,7 +965,7 @@ export class Blotato implements INodeType {
 						operation: ['create'],
 					},
 				},
-				description: 'Whether to schedule post in next free slot for this account. If Scheduled Time is provided, this option is ignored.',
+				description: 'Whether to use the next free slot for this account. Leave Scheduled Time empty when enabled.',
 			},
 
 			// Thread input method toggle
@@ -850,6 +1029,16 @@ export class Blotato implements INodeType {
 								default: '',
 								description: 'Text content of additional thread',
 								required: true,
+								displayOptions: { hide: { '/platform': MEDIA_ONLY_THREADS } },
+							},
+							{
+								displayName: 'Text',
+								name: 'text',
+								type: 'string',
+								typeOptions: { rows: 3 },
+								default: '',
+								displayOptions: { show: { '/platform': MEDIA_ONLY_THREADS } },
+								description: 'Add text or attach at least one image or video',
 							},
 							{
 								displayName: 'Media URLs (Optional)',
@@ -872,7 +1061,7 @@ export class Blotato implements INodeType {
 				type: 'string',
 				default: '[]',
 				description:
-					'Array of posts from previous node. Each item must have "text" (string) and optionally "mediaUrls" (array of strings) properties.',
+					'Array of posts with "text" and optional "mediaUrls" (array of strings). Discord and Telegram allow media without text.',
 				placeholder: '[{"text": "Post 1", "mediaUrls": []}, {"text": "Post 2", "mediaUrls": []}]',
 				hint: 'Correct format: [{"text": "Post 1", "mediaUrls": []}, {"text": "Post 2", "mediaUrls": []}]',
 				validateType: 'array',
@@ -935,8 +1124,8 @@ export class Blotato implements INodeType {
 						platform: ['tiktok'],
 					},
 				},
-				description: 'Title for Tiktok slideshow, less than 90 characters. Defaults to first 90 characters of the \'text\' field.',
-				hint: 'Applies to Tiktok slideshows only.',
+				description: 'Title for TikTok slideshow, less than 90 characters. Defaults to first 90 characters of the \'text\' field.',
+				hint: 'Applies to TikTok slideshows only.',
 			},
 			{
 				displayName: 'Post As Draft',
@@ -950,8 +1139,8 @@ export class Blotato implements INodeType {
 						platform: ['tiktok'],
 					},
 				},
-				description: 'Whether to post a DRAFT video/slideshow. It will go to your Tiktok Inbox > System Notifications. Finalize your publishing options in the Tiktok app.',
-				hint: 'Post a DRAFT video/slideshow. It will go to your Tiktok Inbox > System Notifications. Finalize your publishing options in the Tiktok app.'
+				description: 'Whether to post a DRAFT video/slideshow. It will go to your TikTok Inbox > System Notifications. Finalize your publishing options in the TikTok app.',
+				hint: 'Open Inbox → System Notifications in TikTok to finish publishing the draft.',
 			},
 			{
 				displayName: 'Disable Comments',
@@ -1070,50 +1259,13 @@ export class Blotato implements INodeType {
 						postCreateTiktokOptionIsDraft: [true],
 					},
 				},
-				description: 'Whether to automatically add music. Only works for Tiktok slideshows.',
+				description: 'Whether to automatically add music. Only works for TikTok slideshows.',
 			},
 
 			// post.target - facebook
 			{
-				displayName: 'Facebook Page',
-				name: 'facebookPageId',
-				type: 'resourceLocator',
-				modes: [
-					{
-						displayName: 'From List',
-						name: 'list',
-						type: 'list',
-						placeholder: 'Select a Facebook Page for this account',
-						typeOptions: {
-							searchListMethod: 'getSubaccounts',
-						},
-					},
-					{
-						displayName: 'By ID',
-						name: 'id',
-						type: 'string',
-						placeholder: 'e.g. 123456789012345',
-						validation: [
-							{
-								type: 'regex',
-								properties: {
-									regex: '^[0-9]+$',
-									errorMessage: 'Not a valid Facebook Page ID (only numbers)',
-								},
-							},
-						],
-					},
-				],
-				default: { mode: 'list', value: '' },
-				required: true,
-				displayOptions: {
-					show: {
-						resource: ['post'],
-						operation: ['create'],
-						platform: ['facebook'],
-					},
-				},
-				description: 'The Facebook Page ID to post to',
+				...facebookPageField,
+				displayOptions: { show: { resource: ['post'], operation: ['create'], platform: ['facebook'] } },
 			},
 
 			// post.target - pinterest
@@ -1121,7 +1273,15 @@ export class Blotato implements INodeType {
 				displayName: 'Pinterest Board',
 				name: 'pinterestBoardId',
 				type: 'resourceLocator',
+				typeOptions: { loadOptionsDependsOn: ['accountId.value'] },
 				modes: [
+					{
+						displayName: 'From List',
+						name: 'list',
+						type: 'list',
+						placeholder: 'Select a Pinterest board',
+						typeOptions: { searchListMethod: 'getPinterestBoards', searchable: true },
+					},
 					{
 						displayName: 'By ID',
 						name: 'id',
@@ -1138,7 +1298,7 @@ export class Blotato implements INodeType {
 						],
 					},
 				],
-				default: { mode: 'id', value: '' },
+				default: { mode: 'list', value: '' },
 				required: true,
 				displayOptions: {
 					show: {
@@ -1148,7 +1308,7 @@ export class Blotato implements INodeType {
 					},
 				},
 				description:
-					'The Pinterest Board ID to pin to. Pinterest requires at least one image in mediaUrls.',
+					'Select a board owned by the chosen Pinterest account or enter a board ID',
 			},
 			{
 				displayName: 'Pin Title (Optional)',
@@ -1179,7 +1339,7 @@ export class Blotato implements INodeType {
 						platform: ['youtube'],
 					},
 				},
-				description: 'Title of the Youtube video',
+				description: 'Title of the YouTube video',
 			},
 			{
 				displayName: 'Privacy Status',
@@ -1207,7 +1367,7 @@ export class Blotato implements INodeType {
 						platform: ['youtube'],
 					},
 				},
-				description: 'Privacy setting for the Youtube video',
+				description: 'Privacy setting for the YouTube video',
 			},
 			{
 				displayName: 'Notify Subscribers',
@@ -1266,6 +1426,8 @@ export class Blotato implements INodeType {
 					},
 				},
 				options: [
+					...googleBusinessOptions,
+					...telegramOptions,
 					{
 						displayName: 'Alt Text',
 						name: 'instagramAltText',
@@ -1339,8 +1501,8 @@ export class Blotato implements INodeType {
 								'/postCreateTiktokOptionIsDraft': [true],
 							},
 						},
-						description: 'Only applies to Tiktok slideshows with multiple images. The index of the image to use as thumbnail cover (starts at 0).',
-						hint: 'Only applies to Tiktok slideshows with multiple images. The index of the image to use as thumbnail cover (starts at 0).',
+						description: 'Only applies to TikTok slideshows with multiple images. The index of the image to use as thumbnail cover (starts at 0).',
+						hint: 'Only applies to TikTok slideshows with multiple images. The index of the image to use as thumbnail cover (starts at 0).',
 					},
 					{
 						displayName: 'Link Preview',
@@ -1356,7 +1518,7 @@ export class Blotato implements INodeType {
 						description: 'URL to attach as a link preview to the Facebook post',
 					},
 					{
-						displayName: 'Linkedin Page',
+						displayName: 'LinkedIn Page',
 						name: 'linkedinPageId',
 						type: 'resourceLocator',
 						modes: [
@@ -1364,7 +1526,7 @@ export class Blotato implements INodeType {
 								displayName: 'From List',
 								name: 'list',
 								type: 'list',
-								placeholder: 'Select a Linkedin Page',
+								placeholder: 'Select a LinkedIn Page',
 								typeOptions: {
 									searchListMethod: 'getSubaccounts',
 								},
@@ -1379,7 +1541,7 @@ export class Blotato implements INodeType {
 										type: 'regex',
 										properties: {
 											regex: '^[0-9]+$',
-											errorMessage: 'Not a valid Linkedin Page ID (only numbers)',
+											errorMessage: 'Not a valid LinkedIn Page ID (only numbers)',
 										},
 									},
 								],
@@ -1391,7 +1553,7 @@ export class Blotato implements INodeType {
 								'/platform': ['linkedin'],
 							},
 						},
-						description: 'Post to a Linkedin Company Page instead of your personal profile',
+						description: 'Post to a LinkedIn Company Page instead of your personal profile',
 					},
 					{
 						displayName: 'Media Type',
@@ -1400,12 +1562,16 @@ export class Blotato implements INodeType {
 						default: 'reel',
 						options: [
 							{
-								name: 'Video',
-								value: 'video',
-							},
-							{
 								name: 'Reel',
 								value: 'reel',
+							},
+							{
+								name: 'Story',
+								value: 'story',
+							},
+							{
+								name: 'Video (Legacy)',
+								value: 'video',
 							},
 						],
 						displayOptions: {
@@ -1414,7 +1580,7 @@ export class Blotato implements INodeType {
 							},
 						},
 						description:
-							'Type of Facebook video post - regular video or reel. Only applies for video posts. Ignored for text and image posts.',
+							'Choose Reel for new videos or Story for one image or video. Video (Legacy) is for older workflows. Omit Media Type for text or image feed posts.',
 					},
 					{
 						displayName: 'Media Type',
@@ -1465,6 +1631,19 @@ export class Blotato implements INodeType {
 						description: 'URL the pin should link to',
 					},
 					{
+						displayName: 'Playlist Names or IDs',
+						name: 'youtubePlaylistIds',
+						type: 'multiOptions',
+						default: [],
+						displayOptions: { show: { '/platform': ['youtube'] } },
+						typeOptions: {
+							loadOptionsMethod: 'getYoutubePlaylists',
+							loadOptionsDependsOn: ['accountId.value'],
+						},
+						description:
+							'Add the video to up to five playlists on the selected channel. Choose from the list, or specify IDs using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+					},
+					{
 						displayName: 'Reply Control',
 						name: 'threadsReplyControl',
 						type: 'options',
@@ -1499,6 +1678,38 @@ export class Blotato implements INodeType {
 							'Schedule the post for a future time. For example: "2024-12-31T23:59:59Z" for UTC time.',
 					},
 					{
+						displayName: 'Thumbnail URL',
+						name: 'youtubeThumbnailUrl',
+						type: 'string',
+						default: '',
+						placeholder: 'https://example.com/thumbnail.jpg',
+						displayOptions: { show: { '/platform': ['youtube'] } },
+						description:
+							'Public URL of a JPEG or PNG image up to 2 MB. The verified YouTube channel must have custom thumbnails enabled.',
+					},
+					{
+						displayName: 'Trial Reel',
+						name: 'instagramTrialReel',
+						type: 'options',
+						default: 'off',
+						displayOptions: { show: { '/platform': ['instagram'] } },
+						description:
+							'Show one Reel video to non-followers first. Choose how to share it with followers later.',
+						options: [
+							{ name: 'Off', value: 'off', description: 'Publish normally' },
+							{
+								name: 'Manual',
+								value: 'MANUAL',
+								description: 'You decide when to share the Reel with followers',
+							},
+							{
+								name: 'Automatic',
+								value: 'SS_PERFORMANCE',
+								description: 'Instagram decides based on the performance of the Reel',
+							},
+						],
+					},
+					{
 						displayName: 'Video Cover Timestamp',
 						name: 'videoCoverTimestamp',
 						type: 'number',
@@ -1515,8 +1726,8 @@ export class Blotato implements INodeType {
 								'/postCreateTiktokOptionIsDraft': [true],
 							},
 						},
-						description: 'Only applies to Tiktok videos. Location in milliseconds of video to be used as thumbnail cover. Must be whole number (1000 for 1 second). If not provided, the frame at 0 milliseconds will be used.',
-						hint: 'Only applies to Tiktok videos. Location in milliseconds of video to be used as thumbnail cover. Must be whole number (1000 for 1 second). If not provided, the frame at 0 milliseconds will be used.'
+						description: 'Only applies to TikTok videos. Location in milliseconds of video to be used as thumbnail cover. Must be whole number (1000 for 1 second). If not provided, the frame at 0 milliseconds will be used.',
+						hint: 'Enter whole milliseconds to select the cover frame. Use 1000 for one second or 0 for the first frame.',
 					},
 				],
 			},
@@ -1524,8 +1735,21 @@ export class Blotato implements INodeType {
 	};
 
 	methods = {
+		loadOptions: { getYoutubePlaylists },
 		listSearch: {
+			getComments,
+			getConversations,
+			getDmAutomations,
+			getMessages,
+			getReplySources,
+			getPinterestBoards,
+			getPublishedPosts,
+			getScheduledPosts,
+			getPostingSlots,
 			getAccounts,
+			getDiscordChannels,
+			getGoogleLocations,
+			getSlackChannels,
 			getSubaccounts,
 			getTemplates,
 		},
@@ -1553,19 +1777,11 @@ export class Blotato implements INodeType {
 						json: true,
 					};
 
-					let responseData;
-					try {
-						responseData = await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'blotatoApi',
-							options,
-						);
-					} catch (error) {
-						// Return empty fields on error to prevent blocking the UI
-						return {
-							fields: [],
-						};
-					}
+					const responseData = await this.helpers.httpRequestWithAuthentication.call(
+						this,
+						'blotatoApi',
+						options,
+					);
 
 					// Parse the response (httpRequestWithAuthentication returns parsed JSON)
 					const templatesData = typeof responseData === 'string' ? JSON.parse(responseData) : responseData;
@@ -1692,10 +1908,7 @@ export class Blotato implements INodeType {
 
 					return { fields };
 				} catch (error) {
-					// On error, return empty fields
-					return {
-						fields: [],
-					};
+					throw lookupError(this, error, 'template inputs');
 				}
 			},
 		},
@@ -1704,12 +1917,73 @@ export class Blotato implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const inputItems = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
+		const discordForums = new Map<string, Set<string>>();
 
 		for (let i = 0; i < inputItems.length; i++) {
 			const resource = this.getNodeParameter('resource', i);
 			const operation = this.getNodeParameter('operation', i);
 
-			const options: IHttpRequestOptions = {
+			if (resource === 'media' && operation === 'uploadFile') {
+				const json = await uploadFileDirectly.call(this, i);
+				returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'publishedPost' || (resource === 'post' && operation === 'getAll')) {
+				const results = await executePostRead.call(this, resource, operation as string, i);
+				for (const json of results) returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'message' && operation === 'send') {
+				const json = await sendMessage.call(this, i);
+				returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'comment' && (operation === 'create' || operation === 'reply')) {
+				const json = await writeComment.call(this, operation, i);
+				returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'billing') {
+				const json = await executeCredit.call(this, operation as string, i);
+				returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'analytics') {
+				const results = await executeAnalytics.call(this, operation as string, i);
+				for (const json of results) returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'dmAutomation') {
+				const results = await executeDmAutomation.call(this, operation as string, i);
+				for (const json of results) returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'comment' || resource === 'conversation' || resource === 'message') {
+				const results = await executeInboxRead.call(this, resource, operation as string, i);
+				for (const json of results) returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'pinterestBoard' || resource === 'user') {
+				const results = await executeAccountRead.call(this, resource, operation as string, i);
+				for (const json of results) returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			if (resource === 'scheduledPost' || resource === 'postingSlot') {
+				const results = await executeScheduling.call(this, resource, operation as string, i);
+				for (const json of results) returnData.push({ json, pairedItem: { item: i } });
+				continue;
+			}
+
+			const options: Omit<IHttpRequestOptions, 'body'> & { body?: BlotatoBody } = {
 				url: '', // Will be set based on resource/operation
 			};
 
@@ -1900,7 +2174,7 @@ export class Blotato implements INodeType {
 							const sizeMB = (dataBuffer.length / (1024 * 1024)).toFixed(2);
 							throw new NodeOperationError(
 								this.getNode(),
-								`File size (${sizeMB}MB) exceeds ${BINARY_UPLOAD_MAX_SIZE_MB}MB limit. Large files should be uploaded via URL instead of binary data. You can use Google Drive (up to 60MB), Dropbox, Frame.io, or similar services. S3/GCS buckets are recommended for very large files.`,
+								`File size (${sizeMB}MB) exceeds the ${BINARY_UPLOAD_MAX_SIZE_MB} MB limit. Choose Presigned Upload (Local Files) or provide a public URL.`,
 								{ itemIndex: i },
 							);
 						}
@@ -1912,7 +2186,7 @@ export class Blotato implements INodeType {
 						options.body = { url: dataUri };
 					} else {
 						// Handle URL upload
-						options.body = { url: this.getNodeParameter('mediaUrl', i) };
+						options.body = { url: this.getNodeParameter('mediaUrl', i) as string };
 					}
 				} else {
 					throw new NodeOperationError(
@@ -1952,19 +2226,16 @@ export class Blotato implements INodeType {
 						},
 						content: {
 							platform: platform,
-							text: this.getNodeParameter('postContentText', i),
+							text: this.getNodeParameter('postContentText', i, '') as string,
 							mediaUrls: (() => {
 								const mediaUrlsParam = this.getNodeParameter('postContentMediaUrls', i);
 								// Handle both string (comma-separated) and array inputs
 								if (Array.isArray(mediaUrlsParam)) {
+									if (platform === 'telegram') return mediaUrlsParam;
 									// If already an array (e.g., from GET VIDEO imageUrls), use it directly
 									return mediaUrlsParam.filter(url => url && typeof url === 'string');
 								} else if (typeof mediaUrlsParam === 'string') {
-									// If string, split by comma (existing behavior)
-									return mediaUrlsParam
-										.split(',')
-										.map((url) => url.trim())
-										.filter(Boolean);
+									return splitMediaUrls(mediaUrlsParam, platform);
 								}
 								// If empty or other type, return empty array
 								return [];
@@ -1975,7 +2246,7 @@ export class Blotato implements INodeType {
 				};
 
 				// Validate media requirements for specific platforms
-				const mediaUrls = options.body.post.content.mediaUrls as string[];
+				const mediaUrls = options.body.post.content.mediaUrls;
 				const requiresMedia = ['instagram', 'tiktok', 'pinterest', 'youtube'].includes(platform);
 
 				if (requiresMedia && mediaUrls.length === 0) {
@@ -1987,12 +2258,13 @@ export class Blotato implements INodeType {
 				}
 
 				// Handle options collection
-				const postOptions = this.getNodeParameter('options', i, {}) as {
+				const postOptions = this.getNodeParameter('options', i, {}) as GoogleBusinessOptions & TelegramOptions & {
 					scheduledTime?: string;
 					linkedinPageId?: string | { value?: string };
 					facebookMediaType?: string;
 					facebookLink?: string;
 					instagramMediaType?: string;
+					instagramTrialReel?: string;
 					instagramAudioName?: string;
 					instagramCollaborators?: string;
 					instagramAltText?: string;
@@ -2000,6 +2272,8 @@ export class Blotato implements INodeType {
 					pinterestAltText?: string;
 					pinterestLink?: string;
 					threadsReplyControl?: string;
+					youtubeThumbnailUrl?: string;
+					youtubePlaylistIds?: string[];
 					imageCoverIndex?: number;
 					videoCoverTimestamp?: number;
 				};
@@ -2020,7 +2294,7 @@ export class Blotato implements INodeType {
 					options.body.scheduledTime = scheduledTime;
 				}
 
-				// Add useNextFreeSlot if specified (ignored if scheduledTime is provided)
+				// Preserve both settings for existing workflows. Blotato validates the slot even with a time.
 				const useNextFreeSlot = this.getNodeParameter('useNextFreeSlot', i, false) as boolean;
 				options.body.useNextFreeSlot = useNextFreeSlot;
 
@@ -2042,13 +2316,8 @@ export class Blotato implements INodeType {
 
 						if (additionalPostsData.posts && additionalPostsData.posts.length > 0) {
 							options.body.post.content.additionalPosts = additionalPostsData.posts.map((post) => ({
-								text: post.text,
-								mediaUrls: post.mediaUrls
-									? post.mediaUrls
-											.split(',')
-											.map((url) => url.trim())
-											.filter(Boolean)
-									: [],
+								text: MEDIA_ONLY_THREADS.includes(platform) ? post.text ?? '' : post.text,
+								mediaUrls: post.mediaUrls ? splitMediaUrls(post.mediaUrls, platform) : [],
 							}));
 						}
 					} else if (threadInputMethod === 'array') {
@@ -2068,6 +2337,22 @@ export class Blotato implements INodeType {
 							}
 						}
 
+						if (
+							MEDIA_ONLY_THREADS.includes(platform) &&
+							(!Array.isArray(threadPostsArray) ||
+								threadPostsArray.some(
+									(post) =>
+										!post || typeof post !== 'object' || Array.isArray(post) ||
+										(post.text != null && typeof post.text !== 'string') ||
+										(post.mediaUrls != null && typeof post.mediaUrls !== 'string' && !Array.isArray(post.mediaUrls)),
+								))
+						) {
+							throw new NodeOperationError(
+								this.getNode(),
+								`Provide an array of ${platform === 'telegram' ? 'Telegram' : 'Discord'} thread posts with text or media URLs.`,
+								{ itemIndex: i },
+							);
+						}
 						if (Array.isArray(threadPostsArray) && threadPostsArray.length > 0) {
 							options.body.post.content.additionalPosts = threadPostsArray.map((post: any) => ({
 								text: post.text || '',
@@ -2075,10 +2360,7 @@ export class Blotato implements INodeType {
 									? Array.isArray(post.mediaUrls)
 										? post.mediaUrls
 										: typeof post.mediaUrls === 'string'
-											? post.mediaUrls
-													.split(',')
-													.map((url: string) => url.trim())
-													.filter(Boolean)
+											? splitMediaUrls(post.mediaUrls, platform)
 											: []
 									: [],
 							}));
@@ -2088,11 +2370,76 @@ export class Blotato implements INodeType {
 
 				// platform specific
 				switch (platform) {
+					case 'telegram':
+						options.body.post.target = telegramTarget.call(
+							this, i, options.body.post.content, postOptions,
+						);
+						break;
+					case 'googlebusiness':
+						options.body.post.target = googleBusinessTarget.call(
+							this, i, options.body.post.content, postOptions,
+						);
+						break;
+					case 'discord':
+						options.body.post.target = await discordTarget.call(
+							this,
+							i,
+							accountId,
+							options.body.post.content,
+							discordForums,
+						);
+						break;
+					case 'slack': {
+						const channel = this.getNodeParameter('slackChannelId', i, '') as { value: string } | string;
+						const channelId = typeof channel === 'string' ? channel : channel?.value;
+						if (typeof channelId !== 'string' || !SLACK_CHANNEL_ID.test(channelId.trim())) {
+							throw new NodeOperationError(
+								this.getNode(),
+								'Choose a connected Slack channel or enter its ID, such as C0123456789.',
+								{ itemIndex: i },
+							);
+						}
+						if (!options.body.post.content.text.trim() && !mediaUrls.length) {
+							throw new NodeOperationError(
+								this.getNode(),
+								'Add text or at least one image to the Slack post.',
+								{ itemIndex: i },
+							);
+						}
+						for (const url of mediaUrls) {
+							if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) {
+								throw new NodeOperationError(
+									this.getNode(),
+									'Use an HTTP or HTTPS image URL for the Slack post.',
+									{ itemIndex: i },
+								);
+							}
+							if (/\.(mp4|mov|webm|m4v|avi|mkv|mpeg|mpg)$/i.test(new URL(url).pathname)) {
+								throw new NodeOperationError(
+									this.getNode(),
+									'Slack posts support text and images only. Remove the video or use an image.',
+									{ itemIndex: i },
+								);
+							}
+						}
+						options.body.post.target.channelId = channelId.trim();
+						break;
+					}
 					case 'facebook':
 						options.body.post.target.pageId = (
 							this.getNodeParameter('facebookPageId', i) as { value: string }
 						).value;
-						// Add media type option from options if specified (only for videos)
+						if (postOptions.facebookMediaType === 'story') {
+							const url = mediaUrls[0]?.trim();
+							if (mediaUrls.length !== 1 || !/^https?:\/\//i.test(url) || !URL.canParse(url)) {
+								throw new NodeOperationError(
+									this.getNode(),
+									'A Facebook Story requires exactly one image or video URL (HTTP or HTTPS).',
+									{ itemIndex: i },
+								);
+							}
+							mediaUrls[0] = url;
+						}
 						if (postOptions.facebookMediaType) {
 							options.body.post.target.mediaType = postOptions.facebookMediaType;
 						}
@@ -2185,9 +2532,36 @@ export class Blotato implements INodeType {
 							}
 						}
 						break;
-					case 'instagram':
-						// Add media type option from options (reel or story)
-						if (postOptions.instagramMediaType) {
+					case 'instagram': {
+						const strategy = postOptions.instagramTrialReel;
+						if (strategy !== undefined && strategy !== 'off') {
+							if (strategy !== 'MANUAL' && strategy !== 'SS_PERFORMANCE') {
+								throw new NodeOperationError(
+									this.getNode(),
+									'Choose Off, Manual or Automatic for Trial Reel.',
+									{ itemIndex: i },
+								);
+							}
+							if (postOptions.instagramMediaType === 'story') {
+								throw new NodeOperationError(
+									this.getNode(),
+									'Choose Reel instead of Story or turn off Trial Reel.',
+									{ itemIndex: i },
+								);
+							}
+							// Leave URLs without a recognizable file extension to Blotato.
+							const path = mediaUrls[0].trim().split(/[?#]/, 1)[0];
+							const isImage = /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|tiff?|webp)$/i.test(path);
+							if (mediaUrls.length !== 1 || !path || isImage) {
+								throw new NodeOperationError(
+									this.getNode(),
+									'An Instagram Trial Reel requires exactly one video.',
+									{ itemIndex: i },
+								);
+							}
+							options.body.post.target.mediaType = 'reel';
+							options.body.post.target.trial = { graduationStrategy: strategy };
+						} else if (postOptions.instagramMediaType) {
 							options.body.post.target.mediaType = postOptions.instagramMediaType;
 						}
 						// Add audio name for Reels
@@ -2215,11 +2589,17 @@ export class Blotato implements INodeType {
 							options.body.post.target.coverImageUrl = postOptions.instagramCoverImageUrl;
 						}
 						break;
+					}
 					case 'pinterest':
-						// Required board ID
-						options.body.post.target.boardId = (
-							this.getNodeParameter('pinterestBoardId', i) as { value: string }
-						).value;
+						const boardId = locatorId(this.getNodeParameter('pinterestBoardId', i));
+						if (!/^\d+$/.test(boardId)) {
+							throw new NodeOperationError(
+								this.getNode(),
+								'Select a Pinterest board or enter its ID as a string of digits.',
+								{ itemIndex: i },
+							);
+						}
+						options.body.post.target.boardId = boardId;
 						// Optional fields
 						const pinTitle = this.getNodeParameter(
 							'postCreatePinterestOptionTitle',
@@ -2237,7 +2617,7 @@ export class Blotato implements INodeType {
 							options.body.post.target.link = postOptions.pinterestLink;
 						}
 						break;
-					case 'youtube':
+					case 'youtube': {
 						// YouTube requires several fields
 						options.body.post.target.title = this.getNodeParameter(
 							'postCreateYoutubeOptionTitle',
@@ -2259,7 +2639,36 @@ export class Blotato implements INodeType {
 							'postCreateYoutubeOptionContainsSyntheticMedia',
 							i,
 						) as boolean;
+						const { youtubeThumbnailUrl, youtubePlaylistIds } = postOptions;
+						if (youtubeThumbnailUrl != null) {
+							const url = typeof youtubeThumbnailUrl === 'string' ? youtubeThumbnailUrl.trim() : null;
+							if (url === null || (url && (!/^https?:\/\//i.test(url) || !URL.canParse(url)))) {
+								throw new NodeOperationError(
+									this.getNode(),
+									'Enter a public HTTP or HTTPS image URL for the YouTube thumbnail',
+									{ itemIndex: i },
+								);
+							}
+							if (url) options.body.post.target.thumbnailUrl = url;
+						}
+						if (youtubePlaylistIds != null) {
+							if (
+								!Array.isArray(youtubePlaylistIds) ||
+								youtubePlaylistIds.length > 5 ||
+								youtubePlaylistIds.some((id) => typeof id !== 'string' || !id.trim())
+							) {
+								throw new NodeOperationError(
+									this.getNode(),
+									'Select up to five YouTube playlists or provide an array of up to five non-empty playlist IDs',
+									{ itemIndex: i },
+								);
+							}
+							if (youtubePlaylistIds.length) {
+								options.body.post.target.playlistIds = youtubePlaylistIds.map((id) => id.trim());
+							}
+						}
 						break;
+					}
 					case 'twitter':
 						// Twitter requires no additional configuration
 						// Only targetType is needed, which is already set above

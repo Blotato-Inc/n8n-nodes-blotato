@@ -10,6 +10,8 @@ export class BlotatoApi implements ICredentialType {
 
 	displayName = 'Blotato API';
 
+	icon = 'file:../nodes/Blotato/blotato.svg' as const;
+
 	documentationUrl = 'https://help.blotato.com/api/start#authentication';
 
 	properties: INodeProperties[] = [
@@ -35,6 +37,7 @@ export class BlotatoApi implements ICredentialType {
 		properties: {
 			headers: {
 				'blotato-api-key': '={{$credentials?.apiKey}}',
+				'x-blotato-client': 'n8n',
 			},
 		},
 	};
